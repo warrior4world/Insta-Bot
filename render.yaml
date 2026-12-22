@@ -1,0 +1,29 @@
+services:
+  - type: worker
+    name: instagram-gc-command-bot
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    autoDeploy: true
+    envVars:
+      - key: IG_SESSION_ID
+        sync: false
+      - key: TARGET_GROUP_ID
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: ADMIN_IDS
+        value: ""
+      - key: BOT_PREFIX
+        value: "!"
+      - key: DATABASE_PATH
+        value: /var/data/bot.db
+      - key: AUTO_FILTER_ALERTS
+        value: "false"
+      - key: LOG_LEVEL
+        value: INFO
+    disk:
+      name: instagram-gc-bot-data
+      mountPath: /var/data
+      sizeGB: 1

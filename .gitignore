@@ -1,0 +1,8 @@
+.env
+__pycache__/
+*.py[cod]
+.venv/
+data/
+*.db
+*.sqlite3
+session.json
