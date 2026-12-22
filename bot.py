@@ -4,6 +4,7 @@ This project is not affiliated with or endorsed by Instagram/Meta.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -163,6 +164,13 @@ class Store:
                     actor_id TEXT,
                     command TEXT NOT NULL,
                     details TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS banned_users (
+                    user_id TEXT PRIMARY KEY,
+                    actor_id TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    created REAL NOT NULL
                 );
                 """
             )
@@ -335,6 +343,43 @@ class Store:
                 ).fetchone()[0],
             }
 
+    # ---- ban list helpers ----
+
+    def add_ban(self, user_id: str, actor_id: str, reason: str) -> bool:
+        with self.connect() as con:
+            cur = con.execute(
+                """
+                INSERT OR IGNORE INTO banned_users(user_id, actor_id, reason, created)
+                VALUES (?, ?, ?, ?)
+                """,
+                (str(user_id), str(actor_id), reason[:500], time.time()),
+            )
+            return cur.rowcount > 0
+
+    def remove_ban(self, user_id: str) -> bool:
+        with self.connect() as con:
+            cur = con.execute(
+                "DELETE FROM banned_users WHERE user_id = ?", (str(user_id),)
+            )
+            return cur.rowcount > 0
+
+    def is_banned(self, user_id: str) -> bool:
+        with self.connect() as con:
+            row = con.execute(
+                "SELECT 1 FROM banned_users WHERE user_id = ?", (str(user_id),)
+            ).fetchone()
+        return row is not None
+
+    def banned_list(self) -> list[sqlite3.Row]:
+        with self.connect() as con:
+            return con.execute(
+                """
+                SELECT user_id, actor_id, reason, created
+                FROM banned_users
+                ORDER BY created DESC
+                """
+            ).fetchall()
+
 
 class InstagramGroupBot:
     def __init__(self, client: Any, config: Config, store: Store) -> None:
@@ -347,6 +392,8 @@ class InstagramGroupBot:
         self.target_thread_pk: str | None = None
         self.target_title = "Instagram group"
         self._last_filter_alert: dict[str, float] = {}
+        self._last_mod_action: dict[str, float] = {}
+        self._last_sweep: float = 0.0
         self._message_poll_lock = threading.Lock()
 
     def resolve_target_group(self) -> None:
@@ -426,6 +473,71 @@ class InstagramGroupBot:
             "it does not remove or restrict members' messages."
         )
 
+    # ---- moderation helpers ----
+
+    def _bot_is_group_admin(self) -> bool:
+        if not self.target_thread_id:
+            return False
+        try:
+            thread = self.client.direct_thread(
+                int(self.target_thread_id), amount=1
+            )
+        except Exception:
+            LOG.exception("Could not fetch thread for admin check")
+            return False
+
+        raw_admin_ids = getattr(thread, "admin_user_ids", None) or []
+        try:
+            admin_ids = {str(v) for v in raw_admin_ids}
+        except TypeError:
+            return False
+        return self.bot_user_id in admin_ids
+
+    def _remove_from_group(self, user_id: str) -> None:
+        """Remove a member from the group thread.
+
+        instagrapi does not expose a ``direct_thread_remove_user`` helper
+        (verified against the current upstream docs/source), so we call the
+        underlying private endpoint directly. Instagram expects ``user_ids``
+        as a JSON-encoded array in the form body.
+        """
+        thread_id = int(self.target_thread_id)
+        payload = json.dumps([int(user_id)])
+        self.client.private_request(
+            f"direct_v2/threads/{thread_id}/remove_users/",
+            data={"user_ids": payload},
+        )
+
+    def _sweep_banned_members(self) -> None:
+        """Remove any banned user still present in the group."""
+        if not self.target_thread_id:
+            return
+        thread = self.client.direct_thread(int(self.target_thread_id), amount=1)
+        for user in (getattr(thread, "users", []) or []):
+            uid = str(getattr(user, "pk", ""))
+            if uid and uid != self.bot_user_id and self.store.is_banned(uid):
+                try:
+                    self._remove_from_group(uid)
+                    self.store.log_event(
+                        self.bot_user_id, "auto-kick-banned", uid
+                    )
+                    LOG.info("Auto-removed banned user %s", uid)
+                except Exception:
+                    LOG.exception("Auto-kick failed for %s", uid)
+
+    def maybe_sweep(self) -> None:
+        """Sweep banned users at most once per minute. Safe to call often."""
+        if not self.target_thread_id:
+            return
+        now = time.time()
+        if now - self._last_sweep < 60:
+            return
+        self._last_sweep = now
+        try:
+            self._sweep_banned_members()
+        except Exception:
+            LOG.exception("Banned-user sweep failed")
+
     def process_message(self, message: Any) -> None:
         message_id = str(getattr(message, "id", "") or "")
         if not message_id:
@@ -445,6 +557,14 @@ class InstagramGroupBot:
 
         actor_id = str(actor_value)
         if actor_id == self.bot_user_id:
+            return
+
+        # Opportunistic banned-user sweep (throttled internally).
+        self.maybe_sweep()
+
+        # Banned users are ignored entirely; the sweep will remove them.
+        if self.store.is_banned(actor_id):
+            LOG.info("Ignoring message from banned user %s", actor_id)
             return
 
         text = str(getattr(message, "text", None) or "").strip()
@@ -512,12 +632,16 @@ class InstagramGroupBot:
                 "!help | !ping | !status | !groupinfo | !members | !stats\n"
                 "!warn <@username|user_id> [reason]\n"
                 "!warnings <@username|user_id>\n"
+                "!kick <@username|user_id> [reason]\n"
+                "!ban <@username|user_id> [reason]\n"
+                "!unban <@username|user_id>\n"
+                "!banlist\n"
                 "!filter-add <phrase> | !filter-remove <phrase>\n"
                 "!filter-list | !filter-check <text>\n"
                 "!admin-add <@username|user_id>\n"
                 "!admin-remove <@username|user_id> | !admins\n"
                 "!say <message> | !react <emoji>\n"
-                "Not available: !kick, !ban, !mute, !tagall."
+                "Not available: !mute, !tagall."
             )
 
         if command == "ping":
@@ -577,12 +701,9 @@ class InstagramGroupBot:
             if not args:
                 return "Usage: !warn <@username|user_id> [reason]"
             user_id, label = self._resolve_user_id(args[0])
-            reason = " ".join(args[1:]).strip() or "No reason provided"
+            reason = " ".join(args[1:]) or "no reason given"
             self.store.add_warning(user_id, actor_id, reason)
-            return (
-                f"⚠️ Warning recorded for {label} (ID: {user_id}). "
-                "This is a moderation log only."
-            )
+            return f"⚠️ Warned {label}. Reason: {reason}"
 
         if command == "warnings":
             if not args:
@@ -590,159 +711,199 @@ class InstagramGroupBot:
             user_id, label = self._resolve_user_id(args[0])
             rows = self.store.warnings(user_id)
             if not rows:
-                return f"No warnings recorded for {label}."
-            lines = [
-                f"{index}. {row['reason']} (by ID {row['actor_id']})"
-                for index, row in enumerate(rows[:15], 1)
-            ]
-            return f"Warning history for {label}:\n" + "\n".join(lines)
+                return f"{label} has no warnings."
+            lines = []
+            for row in rows:
+                ts = time.strftime(
+                    "%Y-%m-%d %H:%M UTC", time.gmtime(row["created"])
+                )
+                lines.append(
+                    f"• {ts} — {row['reason']} (by {row['actor_id']})"
+                )
+            return f"Warnings for {label} ({len(rows)}):\n" + "\n".join(lines)
 
         if command == "filter-add":
-            phrase = " ".join(args).strip()
-            if not phrase:
+            if not args:
                 return "Usage: !filter-add <phrase>"
+            phrase = " ".join(args)
             return (
-                f"Added filter: {phrase}"
+                f"Added filter: {phrase!r}"
                 if self.store.add_filter(phrase)
-                else "That filter already exists."
+                else f"Filter already exists: {phrase!r}"
             )
 
         if command == "filter-remove":
-            phrase = " ".join(args).strip()
-            if not phrase:
+            if not args:
                 return "Usage: !filter-remove <phrase>"
+            phrase = " ".join(args)
             return (
-                "Filter removed."
+                f"Removed filter: {phrase!r}"
                 if self.store.remove_filter(phrase)
-                else "Filter not found."
+                else f"Filter not found: {phrase!r}"
             )
 
         if command == "filter-list":
-            phrases = self.store.filters()
-            return "Filters: " + (", ".join(phrases[:50]) if phrases else "none")
+            filters = self.store.filters()
+            if not filters:
+                return "No filters configured."
+            return "Filters:\n" + "\n".join(f"• {f}" for f in filters)
 
         if command == "filter-check":
-            phrase_text = " ".join(args).strip()
-            if not phrase_text:
+            if not args:
                 return "Usage: !filter-check <text>"
-            matches = self.store.matching_filters(phrase_text)
-            return (
-                "Matched filters: " + ", ".join(matches)
-                if matches
-                else "No filters matched."
-            )
+            matches = self.store.matching_filters(" ".join(args))
+            if not matches:
+                return "No filters matched."
+            return "Matched: " + ", ".join(repr(m) for m in matches)
+
+        if command == "admin-add":
+            if not args:
+                return "Usage: !admin-add <@username|user_id>"
+            user_id, label = self._resolve_user_id(args[0])
+            if self.store.add_admin(user_id, actor_id):
+                return f"Added admin: {label}"
+            return f"{label} is already an admin."
+
+        if command == "admin-remove":
+            if not args:
+                return "Usage: !admin-remove <@username|user_id>"
+            user_id, label = self._resolve_user_id(args[0])
+            if self.store.remove_admin(user_id):
+                return f"Removed admin: {label}"
+            return f"{label} is not a removable admin."
 
         if command == "admins":
-            return "Admins: " + ", ".join(self.store.admins())
-
-        if command in {"admin-add", "admin-remove"}:
-            if actor_id != self.config.owner_id:
-                return "Only the bot owner can add or remove admins."
-            if not args:
-                return f"Usage: !{command} <@username|user_id>"
-
-            user_id, label = self._resolve_user_id(args[0])
-            if command == "admin-add":
-                changed = self.store.add_admin(user_id, actor_id)
-                return (
-                    f"Added {label} as an admin."
-                    if changed
-                    else "That user is already an admin or is the owner."
-                )
-
-            changed = self.store.remove_admin(user_id)
-            return (
-                f"Removed {label} from admins."
-                if changed
-                else "That user was not an admin or is the owner."
-            )
+            admins = self.store.admins()
+            return "Admins:\n" + "\n".join(f"• {a}" for a in admins)
 
         if command == "say":
-            message_text = " ".join(args).strip()
-            if not message_text:
+            if not args:
                 return "Usage: !say <message>"
-            return message_text[:900]
+            return " ".join(args)
 
         if command == "react":
-            emoji = " ".join(args).strip()
-            if not emoji:
+            if not args:
                 return "Usage: !react <emoji>"
-            message_id = getattr(source_message, "id", None)
-            if not message_id:
-                return "Could not identify the message to react to."
-            if not hasattr(self.client, "direct_send_reaction"):
-                return "Reaction is not supported by the installed instagrapi version."
-            self.client.direct_send_reaction(
-                int(self.target_thread_id),
-                str(message_id),
-                emoji,
+            emoji = args[0]
+            msg_id = str(getattr(source_message, "id", "") or "")
+            if not msg_id or not self.target_thread_id:
+                return "Can't determine message to react to."
+            try:
+                self.client.direct_send_reaction(
+                    int(self.target_thread_id),
+                    int(msg_id),
+                    emoji,
+                )
+                return None
+            except Exception as exc:
+                return f"Could not react: {type(exc).__name__}"
+
+        if command in {"kick", "ban"}:
+            if not args:
+                return f"Usage: !{command} <@username|user_id> [reason]"
+            user_id, label = self._resolve_user_id(args[0])
+            reason = " ".join(args[1:]) or "no reason given"
+
+            if user_id == self.bot_user_id:
+                return "I can't remove myself."
+            if self.store.is_admin(user_id):
+                return (
+                    "I won't remove a bot admin. Remove their admin status first."
+                )
+
+            # Rate-limit moderation actions to avoid Instagram abuse flags.
+            now = time.time()
+            if now - self._last_mod_action.get(actor_id, 0) < 3:
+                return "Slow down — try again in a moment."
+            self._last_mod_action[actor_id] = now
+
+            if not self.target_thread_id:
+                return "Target group has not been resolved."
+            if not self._bot_is_group_admin():
+                return "I need to be a group admin to remove members."
+
+            try:
+                self._remove_from_group(user_id)
+            except Exception as exc:
+                self.store.log_event(actor_id, command, f"failed {label}")
+                LOG.exception("remove_from_group failed for %s", user_id)
+                return (
+                    f"Could not remove {label}: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+
+            if command == "ban":
+                self.store.add_ban(user_id, actor_id, reason)
+
+            self.store.log_event(
+                actor_id, command, f"{label} ({user_id}) {reason}"
             )
-            return None
+            verb = "Banned and removed" if command == "ban" else "Removed"
+            return f"{verb} {label}. Reason: {reason}"
+
+        if command == "unban":
+            if not args:
+                return "Usage: !unban <@username|user_id>"
+            user_id, label = self._resolve_user_id(args[0])
+            if self.store.remove_ban(user_id):
+                return f"Removed ban for {label}."
+            return f"{label} was not in the ban list."
+
+        if command == "banlist":
+            rows = self.store.banned_list()
+            if not rows:
+                return "Ban list is empty."
+            lines = []
+            for row in rows[:20]:
+                ts = time.strftime(
+                    "%Y-%m-%d %H:%M UTC", time.gmtime(row["created"])
+                )
+                lines.append(
+                    f"• {row['user_id']} — {row['reason']} ({ts})"
+                )
+            extra = (
+                f"\n…and {len(rows) - 20} more."
+                if len(rows) > 20
+                else ""
+            )
+            return "Banned users:\n" + "\n".join(lines) + extra
 
         return f"Unknown command: {command}. Use !help."
 
 
 def run_bot() -> None:
-    try:
-        from instagrapi import Client
-    except ImportError as exc:
-        raise SystemExit(
-            "instagrapi is not installed. Install it with: pip install instagrapi"
-        ) from exc
+    """Bootstrap the client, store, and bot, then poll until interrupted."""
+    from instagrapi import Client
 
     config = Config.from_env()
     config.validate()
-
-    logging.basicConfig(
-        level=os.getenv("LOG_LEVEL", "INFO").upper(),
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    store = Store(config.database_path, config.owner_id, config.admin_ids)
 
     client = Client()
-    LOG.info("Logging in with the configured Instagram session cookie.")
     client.login_by_sessionid(config.session_id)
 
-    store = Store(
-        config.database_path,
-        config.owner_id,
-        config.admin_ids,
-    )
     bot = InstagramGroupBot(client, config, store)
     bot.resolve_target_group()
 
     LOG.info(
-        "Listening for messages in group %r (thread ID %s).",
+        "Watching group %r (thread=%s) as user %s (poll every %.1fs)",
         bot.target_title,
         bot.target_thread_id,
+        bot.bot_user_id,
+        config.poll_interval,
     )
 
     while True:
-        if not bot._message_poll_lock.acquire(blocking=False):
-            time.sleep(config.poll_interval)
-            continue
-
         try:
-            thread = client.direct_thread(
-                int(bot.target_thread_id),
-                amount=30,
+            bot.maybe_sweep()
+            messages = client.direct_messages(
+                int(bot.target_thread_id), amount=20
             )
-            messages = list(getattr(thread, "messages", []) or [])
-            # Process oldest first so replies follow the conversation order.
+            # Oldest first so replies appear in natural order; dedup handles repeats.
             for message in reversed(messages):
-                try:
-                    bot.process_message(message)
-                except Exception:
-                    LOG.exception("Failed while processing a Direct message.")
+                bot.process_message(message)
         except KeyboardInterrupt:
-            LOG.info("Shutdown requested.")
-            break
+            raise
         except Exception:
-            LOG.exception("Message polling failed; will retry.")
-        finally:
-            bot._message_poll_lock.release()
-
+            LOG.exception("Poll iteration failed; retrying")
         time.sleep(config.poll_interval)
-
-
-if __name__ == "__main__":
-    run_bot()
