@@ -871,16 +871,62 @@ class InstagramGroupBot:
         return f"Unknown command: {command}. Use !help."
 
 
+# ← NEW: tiny HTTP server so Render's free Web Service stays alive when an
+# external pinger (UptimeRobot / cron-job.org) hits the URL every 5 min.
+def _start_health_server(port: int) -> None:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    started_at = time.time()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802 - stdlib signature
+            body = f"ok uptime={int(time.time() - started_at)}s\n".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return  # silence pinger access-log spam
+
+    server = HTTPServer(("0.0.0.0", port), Handler)
+    threading.Thread(
+        target=server.serve_forever, name="health-http", daemon=True
+    ).start()
+    LOG.info("Health server listening on 0.0.0.0:%s", port)
+
+
 def run_bot() -> None:
-    """Bootstrap the client, store, and bot, then poll until interrupted."""
+    """Bootstrap client, store, bot, then poll until interrupted."""
     from instagrapi import Client
 
     config = Config.from_env()
     config.validate()
     store = Store(config.database_path, config.owner_id, config.admin_ids)
 
+    # ← NEW: bind Render's injected PORT before the slow Instagram login so the
+    # platform health check passes immediately during startup.
+    _start_health_server(int(os.getenv("PORT", "8000")))
+
     client = Client()
+
+    # ← NEW: persist device settings next to the DB so Render restarts look
+    # like the same device to Instagram instead of a fresh login each time.
+    settings_file = Path(config.database_path).parent / "ig_settings.json"
+    if settings_file.exists():
+        try:
+            client.load_settings(settings_file)
+            LOG.info("Loaded saved device settings from %s", settings_file)
+        except Exception:
+            LOG.exception("Could not load saved settings; fresh device")
+
     client.login_by_sessionid(config.session_id)
+
+    try:
+        client.dump_settings(settings_file)
+    except Exception:
+        LOG.exception("Could not persist client settings")
 
     bot = InstagramGroupBot(client, config, store)
     bot.resolve_target_group()

@@ -1,16 +1,16 @@
 services:
-  - type: worker
+  - type: web
     name: ig-gc-bot
     runtime: python
-    plan: starter                 # Background Worker — paid tier
-    region: oregon                # any region works
+    plan: free
+    region: oregon
     buildCommand: pip install -r requirements.txt
     startCommand: python main.py
     envVars:
       - key: PYTHON_VERSION
-        value: 3.11.7
+        value: "3.11.7"
       - key: IG_SESSION_ID
-        sync: false               # set in dashboard — do not commit
+        sync: false
       - key: TARGET_GROUP_ID
         sync: false
       - key: OWNER_ID
@@ -20,14 +20,10 @@ services:
       - key: BOT_PREFIX
         value: "!"
       - key: DATABASE_PATH
-        value: /var/data/bot.db
+        value: /opt/render/project/src/data/bot.db
       - key: AUTO_FILTER_ALERTS
         value: "false"
       - key: POLL_INTERVAL
         value: "5"
       - key: LOG_LEVEL
         value: "INFO"
-    disk:
-      name: bot-data
-      mountPath: /var/data
-      sizeGB: 1
